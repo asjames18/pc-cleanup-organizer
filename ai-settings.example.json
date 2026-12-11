@@ -1,7 +1,12 @@
 {
   "enabled": false,
-  "provider": "rules",
+  "provider": "auto",
+  "ollama_url": "http://127.0.0.1:11434",
+  "ollama_model": "qwen2.5:3b",
+  "ollama_autostart": true,
   "base_url": "https://openrouter.ai/api/v1",
   "model": "openrouter/free",
-  "key_env": "OPENROUTER_API_KEY"
+  "key_env": "OPENROUTER_API_KEY",
+  "timeout": 60,
+  "schema": 2
 }

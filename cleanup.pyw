@@ -7,7 +7,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 IS_WIN = os.name == "nt"
-VERSION = "3.1.2"
+VERSION = "3.2.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -3195,7 +3195,8 @@ def health_score(r):
 
 
 # ---------------------------------------------------------------- recommendations: context -> provider -> allowlisted, validated actions
-AI_DEFAULT = {"enabled": False, "provider": "rules", "base_url": "http://127.0.0.1:1234/v1", "model": "", "key_env": "OPENROUTER_API_KEY", "timeout": 45}
+AI_DEFAULT = {"enabled": False, "provider": "auto", "base_url": "https://openrouter.ai/api/v1", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY", "timeout": 60,
+              "ollama_url": "http://127.0.0.1:11434", "ollama_model": "qwen2.5:3b", "ollama_autostart": True, "schema": 2}
 ACTIONS = {
     "clean": {"risk": "low", "reversible": False, "label": "Clean temp/cache files", "note": "Temp and cache files are deleted (not recycled); apps recreate them. Files in use are skipped."},
     "recycle": {"risk": "low", "reversible": True, "label": "Move files to the Recycle Bin", "note": "Restorable from the Recycle Bin."},
@@ -3242,8 +3243,19 @@ def _remember_failed(a, why):
 
 
 def _ai_fields(s, b):
-    if b.get("provider") in ("rules", "openai"):
+    if b.get("provider") in AI_PROVIDERS:
         s["provider"] = b["provider"]
+    if "ollama_model" in b:
+        s["ollama_model"] = str(b["ollama_model"]).strip()[:120]
+    if "ollama_url" in b:
+        u = str(b["ollama_url"]).strip().rstrip("/")
+        if u and not re.fullmatch(r"https?://\S+", u):
+            raise ValueError("Ollama address must start with http:// or https://")
+        if u.endswith("/v1"):
+            u = u[:-3]
+        s["ollama_url"] = u or OLLAMA_URL
+    if "ollama_autostart" in b:
+        s["ollama_autostart"] = b["ollama_autostart"] is True
     if "base_url" in b:
         u = str(b["base_url"]).strip()
         if u and not re.fullmatch(r"https?://\S+", u):
@@ -3266,12 +3278,19 @@ def _ai_fields(s, b):
 
 def load_ai():
     d = load_json(AI_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
     s = dict(AI_DEFAULT)
     if isinstance(d, dict):
         s.update({k: d[k] for k in AI_DEFAULT if k in d})
     s["enabled"] = s["enabled"] is True
-    if s["provider"] not in ("rules", "openai"):
-        s["provider"] = "rules"
+    # 3.2.0: an older file that pointed the "openai" provider at OpenRouter moves to "auto" (local Ollama first, OpenRouter only if its key works)
+    if int(d.get("schema") or 1) < AI_SCHEMA and d.get("provider") == "openai" and "openrouter.ai" in str(d.get("base_url") or ""):
+        s["provider"] = "auto"
+    s["schema"] = AI_SCHEMA
+    if s["provider"] not in AI_PROVIDERS:
+        s["provider"] = "auto"
+    s["ollama_autostart"] = s.get("ollama_autostart", True) is not False
     try:
         s["timeout"] = max(10, min(120, int(s.get("timeout") or 45)))
     except (TypeError, ValueError):
@@ -3290,9 +3309,193 @@ def save_ai(b):
     return ai_public(s)
 
 
+# ---------------------------------------------------------------- local Ollama (default AI) with OpenRouter as optional fallback
+AI_PROVIDERS = ("auto", "ollama", "openrouter", "openai", "rules")
+AI_SCHEMA = 2
+OLLAMA_URL = "http://127.0.0.1:11434"
+OLLAMA_PREFERRED = ("qwen2.5:3b", "hermes3:8b")  # preference order when the saved model isn't installed
+OLLAMA = {"started": False, "tried": 0.0}
+OR_STATE = {"bad_until": 0.0, "why": ""}  # OpenRouter key rejected: skip it for a while instead of failing on every refresh
+
+
+def _ollama_base(cfg):
+    return (cfg.get("ollama_url") or OLLAMA_URL).rstrip("/")
+
+
+def ollama_tags(cfg, timeout=2.5):
+    """Installed Ollama models, or None if the Ollama server isn't answering."""
+    try:
+        r = _http_get(_ollama_base(cfg) + "/api/tags", {}, timeout=timeout)
+    except Exception:
+        return None
+    return [str(m.get("name") or m.get("model")) for m in (r.get("models") or []) if isinstance(m, dict) and (m.get("name") or m.get("model"))]
+
+
+def _ollama_exe():
+    import shutil
+    for p in (shutil.which("ollama"), os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
+              "/usr/local/bin/ollama", "/usr/bin/ollama"):
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
+def ollama_models(cfg, autostart=True, wait=15):
+    """Installed models; starts `ollama serve` once (hidden) if Ollama is installed but not running. Never installs or pulls."""
+    tags = ollama_tags(cfg)
+    if tags is not None or not autostart or not cfg.get("ollama_autostart", True):
+        return tags
+    if time.time() - OLLAMA["tried"] < 60:  # don't keep relaunching a server that won't start
+        return None
+    exe = _ollama_exe()
+    if not exe:
+        return None
+    OLLAMA["tried"] = time.time()
+    flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)) if IS_WIN else 0
+    try:
+        subprocess.Popen([exe, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags, start_new_session=not IS_WIN)
+        OLLAMA["started"] = True
+        log_action("AI", "Started the local Ollama server (ollama serve) for recommendations")
+    except OSError:
+        return None
+    end = time.time() + wait
+    while time.time() < end:
+        time.sleep(0.7)
+        tags = ollama_tags(cfg)
+        if tags is not None:
+            return tags
+    return None
+
+
+def pick_ollama_model(cfg, tags):
+    want = (cfg.get("ollama_model") or "").strip()
+    if want and want in tags:
+        return want
+    if want and want + ":latest" in tags:
+        return want + ":latest"
+    for p in OLLAMA_PREFERRED:
+        if p in tags:
+            return p
+    return tags[0] if tags else ""
+
+
+def _short_ctx(ctx):
+    """Smaller snapshot for local models: drop fields they don't need (smaller prompt = faster)."""
+    c = json.loads(json.dumps(ctx, default=str))
+    for j in c.get("junk") or []:
+        for k in ("mb", "opt_in", "review_only"):
+            j.pop(k, None)
+    c["junk"] = [j for j in c.get("junk") or [] if (j.get("files") or 0) and not (j.get("size") or "").endswith(" KB")]
+    dl = c.get("downloads")
+    if isinstance(dl, dict):
+        dl.pop("old_mb", None)
+        dl["biggest_old_files"] = (dl.get("biggest_old_files") or [])[:5]
+        oi = dl.get("old_installers")
+        if isinstance(oi, dict):
+            oi["top"] = (oi.get("top") or [])[:3]
+    dup = c.get("duplicates")
+    if isinstance(dup, dict):
+        dup["top"] = (dup.get("top") or [])[:4]
+    au = c.get("app_updates")
+    if isinstance(au, dict):
+        au["items"] = (au.get("items") or [])[:15]
+    return c
+
+
+def _unwrap_ids(items):
+    """Small models often copy the allowlist shape and return \"id\": [\"one-id\"]; unwrap single-element lists."""
+    for it in items:
+        a = it.get("action") if isinstance(it, dict) else None
+        if isinstance(a, dict):
+            for k in ("id", "rule", "tab", "sub", "folder"):
+                v = a.get(k)
+                if isinstance(v, list) and len(v) == 1 and isinstance(v[0], str):
+                    a[k] = v[0]
+    return items
+
+
+def _openrouter_usable(cfg):
+    key = os.environ.get(cfg.get("key_env") or "", "")
+    if not key:
+        return False, "no OpenRouter key is set"
+    if time.time() < OR_STATE["bad_until"]:
+        return False, OR_STATE["why"]
+    return True, ""
+
+
+def _mark_openrouter_bad(err):
+    if "HTTP 401" in err or "HTTP 402" in err or "HTTP 403" in err:
+        OR_STATE.update(bad_until=time.time() + 3600, why="OpenRouter rejected the key (" + err.split(":")[0] + ")")
+
+
+def ai_chain(cfg):
+    """Which AI backends to try, in order, for the chosen provider."""
+    p = cfg["provider"]
+    return {"auto": ["ollama", "openrouter"], "ollama": ["ollama"], "openrouter": ["openrouter"], "openai": ["openai"]}.get(p, [])
+
+
+def run_ai(cfg, ctx):
+    """Try the AI backends in order. Returns (raw_items, note, meta). Never raises."""
+    notes, meta = [], {}
+    for backend in ai_chain(cfg):
+        if backend == "ollama":
+            tags = ollama_models(cfg)
+            if tags is None:
+                notes.append("local Ollama isn't running" + ("" if _ollama_exe() else " (Ollama isn't installed)"))
+                continue
+            model = pick_ollama_model(cfg, tags)
+            if not model:
+                notes.append("local Ollama is running but has no models installed")
+                continue
+            pcfg = {"enabled": True, "base_url": _ollama_base(cfg) + "/v1", "model": model, "key_env": "", "timeout": cfg["timeout"], "local": True}
+            send = _short_ctx(ctx)
+        elif backend == "openrouter":
+            ok, why = _openrouter_usable(cfg)
+            if not ok:
+                notes.append(why)
+                continue
+            pcfg = {"enabled": True, "base_url": cfg["base_url"] if str(cfg.get("base_url") or "").startswith(("http://", "https://")) else "https://openrouter.ai/api/v1",
+                    "model": cfg["model"] or "openrouter/free", "key_env": cfg["key_env"], "timeout": min(cfg["timeout"], 45)}
+            send = ctx
+        else:  # custom OpenAI-compatible endpoint (LM Studio, etc.)
+            pcfg = {"enabled": True, "base_url": cfg["base_url"], "model": cfg["model"], "key_env": cfg["key_env"], "timeout": cfg["timeout"]}
+            send = ctx
+        prov = OpenAICompatProvider(pcfg)
+        try:
+            raw = _unwrap_ids(prov.recommend(send))
+        except Exception as e:
+            err = _err_text(e, os.environ.get(pcfg.get("key_env") or "", ""), pcfg["timeout"])
+            if backend == "openrouter":
+                _mark_openrouter_bad(err)
+            notes.append({"ollama": "local Ollama", "openrouter": "OpenRouter"}.get(backend, "the AI endpoint") + f" failed ({err})")
+            continue
+        meta = dict(prov.meta, backend=backend)
+        if raw:
+            note = ""
+            if notes:
+                note = "Used " + {"ollama": "local Ollama", "openrouter": "OpenRouter"}.get(backend, "the AI endpoint") + " because " + "; ".join(notes) + "."
+            return raw, note, meta
+        notes.append({"ollama": "local Ollama", "openrouter": "OpenRouter"}.get(backend, "the AI endpoint") + " answered but gave nothing usable")
+    if not ai_chain(cfg):
+        return [], "", {}
+    return [], "AI isn't available right now: " + "; ".join(notes) + ". Showing the built-in rules instead.", meta
+
+
+
+def ollama_status(cfg, autostart=False):
+    tags = ollama_models(cfg, autostart=autostart)
+    return {"running": tags is not None, "installed": bool(_ollama_exe()), "models": tags or [], "model": pick_ollama_model(cfg, tags or [])}
+
+
 def ai_public(s=None):
     s = s or load_ai()
-    return {**s, "key_present": bool(s["key_env"] and os.environ.get(s["key_env"]))}
+    out = {**s, "key_present": bool(s["key_env"] and os.environ.get(s["key_env"]))}
+    if s["provider"] in ("auto", "ollama"):
+        out["ollama"] = ollama_status(s)
+    if s["provider"] in ("auto", "openrouter") and time.time() < OR_STATE["bad_until"]:
+        out["openrouter_note"] = OR_STATE["why"]
+    return out
 
 
 def _smart():
@@ -3526,7 +3729,7 @@ def _http_post(url, body, headers, timeout=60):
     import socket
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json", **headers}, method="POST")
     end = time.time() + timeout  # hard deadline: OpenRouter keeps slow requests alive with whitespace, so a socket timeout alone never fires
-    with urllib.request.urlopen(req, timeout=min(timeout, 20)) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # local Ollama sends nothing until the answer is ready
         buf = bytearray()
         while True:
             if time.time() > end:
@@ -3633,11 +3836,15 @@ class OpenAICompatProvider:
         if not self.cfg.get("enabled") or not self.cfg.get("base_url") or not self.cfg.get("model"):
             return []
         key = os.environ.get(self.cfg.get("key_env") or "", "")
-        body = {"model": self.cfg["model"], "temperature": 0.1, "max_tokens": 8000,
+        local = bool(self.cfg.get("local"))
+        body = {"model": self.cfg["model"], "temperature": 0.1, "max_tokens": 1500 if local else 8000,
                 "messages": [{"role": "system", "content": SYS_PROMPT}, {"role": "user", "content": json.dumps(ctx, default=str, separators=(",", ":"))[:20000]}],
                 "response_format": {"type": "json_object"}}
         url = self.cfg["base_url"].rstrip("/") + "/chat/completions"
-        hdr = {"Authorization": f"Bearer {key}"} if key else {}
+        hdr = {"Authorization": f"Bearer {key}"} if key and not local else {}
+        if local:  # Ollama: keep the model loaded between refreshes and give the prompt room
+            body["keep_alive"] = "15m"
+
         if "openrouter.ai" in url:
             hdr.update({"HTTP-Referer": "http://127.0.0.1/pc-cleanup", "X-Title": "PC Cleanup"})
             # free router often lands on "thinking" models that can spend the whole budget reasoning: keep it short
@@ -3808,17 +4015,9 @@ def recommendations(refresh=False):
     ctx = build_context()
     allowed = {a["type"] for a in ctx["allowed_actions"]}
     note, meta, ai_raw = "", {}, []
-    if cfg["provider"] == "openai":
-        prov = OpenAICompatProvider(cfg)
-        try:
-            ai_raw = prov.recommend(ctx)
-            if not ai_raw:
-                note = ("The AI model used its whole answer budget thinking and returned no text"
-                        if prov.meta.get("empty") and prov.meta.get("finish") == "length" else
-                        "The AI answered but gave nothing usable") + f" ({prov.meta.get('model') or cfg['model']}); showing the built-in rules. Try Refresh again or pick another model."
-        except Exception as e:
-            note = f"AI didn't work this time ({_err_text(e, os.environ.get(cfg.get('key_env') or '', ''), cfg['timeout'])}); showing the built-in rules instead."
-        meta = prov.meta
+    uses_ai = cfg["provider"] != "rules"
+    if uses_ai:
+        ai_raw, note, meta = run_ai(cfg, ctx)
     rules = RulesProvider().recommend(ctx)
     items, seen, dropped = [], set(), 0
     skip, hidden = _skip_sigs(), set()
@@ -3841,20 +4040,58 @@ def recommendations(refresh=False):
     for n, it in enumerate(items):
         it["n"] = n
     n_ai = sum(1 for i in items if i["source"] == "AI")
-    if cfg["provider"] == "openai" and ai_raw and not n_ai and not note:
+    if uses_ai and ai_raw and not n_ai and not note:
         note = "The AI's suggestions were too generic or not allowed on this PC; showing the built-in rules."
     RECS["last"] = {"enabled": True, "provider": cfg["provider"], "items": items, "note": note, "time": time.strftime("%H:%M"),
                     "ai_count": n_ai, "ai_dropped": dropped, "model": meta.get("model", ""), "seconds": meta.get("seconds"),
-                    "json_mode": meta.get("json_mode"), "has_smart": bool(_smart()), "hidden": len(hidden)}
-    if cfg["provider"] == "openai":
-        log_action("AI", f"Recommendations refresh: {n_ai} AI + {len(items) - n_ai} rules item(s), {dropped} AI item(s) dropped"
+                    "json_mode": meta.get("json_mode"), "backend": meta.get("backend", ""), "has_smart": bool(_smart()), "hidden": len(hidden)}
+    if uses_ai:
+        log_action("AI", f"Recommendations refresh ({cfg['provider']}{', via ' + meta['backend'] if meta.get('backend') else ''}): {n_ai} AI + {len(items) - n_ai} rules item(s), {dropped} AI item(s) dropped"
                          + (f", model {meta.get('model')}, {meta.get('seconds')}s" if meta.get("model") else "") + (f"; {note}" if note else ""))
     return RECS["last"]
 
 
+def _ai_test_ollama(cfg):
+    t0 = time.time()
+    out = {"endpoint": _ollama_base(cfg), "backend": "ollama", "key_present": False, "timeout": cfg["timeout"]}
+    tags = ollama_models(cfg)
+    if tags is None:
+        out.update(ok=False, ms=int((time.time() - t0) * 1000), error="Local Ollama isn't running" + ("" if _ollama_exe() else " and isn't installed"))
+        return out
+    model = pick_ollama_model(cfg, tags)
+    out["requested_model"] = model
+    if not model:
+        out.update(ok=False, ms=int((time.time() - t0) * 1000), error="Ollama is running but has no models installed")
+        return out
+    try:
+        r = _http_post(_ollama_base(cfg) + "/v1/chat/completions", {"model": model, "temperature": 0, "max_tokens": 20, "keep_alive": "15m",
+                       "messages": [{"role": "user", "content": "Reply with exactly: ok"}]}, {}, timeout=min(cfg["timeout"], 90))
+        msg = ((r.get("choices") or [{}])[0].get("message") or {})
+        out.update(ok=True, ms=int((time.time() - t0) * 1000), model=str(r.get("model") or model)[:80], provider="local Ollama",
+                   reply=str(msg.get("content") or "")[:80])
+    except Exception as e:
+        out.update(ok=False, ms=int((time.time() - t0) * 1000), error=_err_text(e, "", cfg["timeout"]))
+    return out
+
+
 def ai_test(b):
-    """User-initiated: one tiny request to check the endpoint, model and key. Reports latency and errors, never the key."""
-    cfg = _ai_fields(load_ai(), {k: b[k] for k in ("base_url", "model", "key_env", "timeout") if k in b})
+    """User-initiated: one tiny request to check the chosen AI (local Ollama, OpenRouter or another endpoint). Never shows the key."""
+    cfg = _ai_fields(load_ai(), {k: b[k] for k in ("provider", "base_url", "model", "key_env", "timeout", "ollama_model", "ollama_autostart") if k in b})
+    chain = ai_chain(cfg)
+    if chain and chain[0] == "ollama":
+        o = _ai_test_ollama(cfg)
+        log_action("AI", f"Tested local Ollama ({o.get('requested_model', '')}): " + (f"OK in {o['ms']} ms" if o["ok"] else f"failed: {o['error']}"))
+        if o["ok"] or chain == ["ollama"]:
+            return o
+        r = ai_test({**b, "provider": "openrouter"})
+        r["note"] = f"Local Ollama: {o['error']}. Checked OpenRouter instead."
+        return r
+    if not chain:
+        return {"ok": False, "ms": 0, "endpoint": "", "key_present": False, "timeout": cfg["timeout"],
+                "error": "Built-in rules only: no AI is used. Pick Auto, Local Ollama or OpenRouter to test an AI."}
+    if chain == ["openrouter"] and not os.environ.get(cfg.get("key_env") or "", ""):
+        return {"ok": False, "ms": 0, "endpoint": "https://openrouter.ai", "key_present": False, "timeout": cfg["timeout"],
+                "error": f"No OpenRouter key is set (environment variable {cfg.get('key_env') or 'OPENROUTER_API_KEY'}). The built-in rules are used instead."}
     if not cfg["base_url"] or not cfg["model"]:
         raise ValueError("Enter an endpoint and a model first")
     key = os.environ.get(cfg["key_env"] or "", "")
@@ -4166,6 +4403,8 @@ def ext_post(p, b):
         return ai_models(b)
     if p == "/api/ai/settings":
         return save_ai(b)
+    if p == "/api/ai/ollama":
+        return ollama_status(load_ai())
     if p == "/api/recs/refresh":
         return recommendations(True)
     if p == "/api/recs/preview":
@@ -4548,16 +4787,19 @@ select.sel{background:#0d1017;border:1px solid var(--line);border-radius:10px;pa
     <div class="row"><div style="flex:1"><b>Recommendations</b><div class="note">When on, the Dashboard lists suggestions. Each one has an Apply button that always shows a confirm card first. Off means nothing is computed and no network calls are made.</div></div>
       <button class="toggle" id="aiToggle" type="button"><span class="sw"></span><span id="aiState">Off</span></button></div>
     <div class="form">
-      <label>Provider</label><div class="seg2" id="aiProv"><button data-p="rules">Built-in rules (local)</button><button data-p="openai">OpenAI-compatible AI</button></div>
-      <label>Endpoint (base URL)</label><input id="aiUrl" spellcheck="false" placeholder="http://127.0.0.1:1234/v1">
-      <label>Model</label><div class="row" style="gap:8px"><input id="aiModel" list="aiModelList" spellcheck="false" placeholder="openrouter/free" style="flex:1"><button class="ghost mini" id="aiLoadModels" type="button" title="Ask the endpoint which models it has">Load models</button></div>
-      <label>API key variable</label><input id="aiKey" spellcheck="false" placeholder="OPENROUTER_API_KEY">
+      <label>Provider</label><div class="seg2" id="aiProv" style="flex-wrap:wrap"><button data-p="auto">Auto: local Ollama, then OpenRouter</button><button data-p="ollama">Local Ollama</button><button data-p="openrouter">OpenRouter</button><button data-p="openai">Other OpenAI-compatible</button><button data-p="rules">Built-in rules only</button></div>
+      <label class="olOnly">Local Ollama model</label><div class="row olOnly" style="gap:8px"><input id="aiOlModel" list="aiOlList" spellcheck="false" placeholder="qwen2.5:3b" style="flex:1"><button class="ghost mini" id="aiOlModels" type="button" title="List the models installed in Ollama">List installed</button></div>
+      <label class="olOnly">Start Ollama if needed</label><div class="olOnly"><label style="display:inline-flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="aiOlAuto"> Start the local Ollama server (<code>ollama serve</code>) if it isn't running. Never installs or downloads models.</label></div>
+      <label class="orOnly">OpenRouter / endpoint (base URL)</label><input class="orOnly" id="aiUrl" spellcheck="false" placeholder="https://openrouter.ai/api/v1">
+      <label class="orOnly">OpenRouter / endpoint model</label><div class="row orOnly" style="gap:8px"><input id="aiModel" list="aiModelList" spellcheck="false" placeholder="openrouter/free" style="flex:1"><button class="ghost mini" id="aiLoadModels" type="button" title="Ask the endpoint which models it has">Load models</button></div>
+      <label class="orOnly">API key variable</label><input class="orOnly" id="aiKey" spellcheck="false" placeholder="OPENROUTER_API_KEY">
       <label>Timeout (seconds)</label><input id="aiTimeout" type="number" min="10" max="120" style="max-width:120px">
     </div>
     <datalist id="aiModelList"><option value="openrouter/free">OpenRouter picks a free model</option></datalist>
+    <datalist id="aiOlList"></datalist>
     <div class="aitest" id="aiTestOut"></div>
     <div class="note" style="margin-top:12px" id="aiNote"></div>
-    <div class="applybar"><span class="sp">Examples: LM Studio http://127.0.0.1:1234/v1 · Ollama http://127.0.0.1:11434/v1 · OpenRouter https://openrouter.ai/api/v1</span><button class="ghost" id="aiTest">Test AI connection</button><button class="btn" id="aiSave">Save settings</button></div>
+    <div class="applybar"><span class="sp">Auto tries local Ollama first (offline, no key). OpenRouter is only used if its key works. If neither answers, the built-in rules are shown.</span><button class="ghost" id="aiTest">Test AI connection</button><button class="btn" id="aiSave">Save settings</button></div>
   </div>
 </section>
 
@@ -4943,7 +5185,7 @@ async function loadRecs(refresh){let ai;try{ai=await api("/api/ai")}catch(e){ret
   if(!ai.enabled){$("#recCard").innerHTML=`<div class="off"><div class="ic">${svg('<path d="M12 3l1.8 4.6L18.5 9l-4.7 1.6L12 15l-1.8-4.4L5.5 9l4.7-1.4z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>')}</div>
     <div class="t"><b>AI Recommendations</b><span class="tag">Off</span><small>Off — turn on in Settings. While it's off nothing runs automatically and no network calls are made.</small></div><button class="ghost" id="recOpen">Open Settings <kbd>,</kbd></button></div>`;
     $("#recOpen").onclick=()=>show("settings");return}
-  if(refresh&&ai.provider==="openai")$("#recCard").innerHTML=`<b style="font-size:15px">Recommendations</b><div class="bar indet" style="margin-top:12px"><i></i></div><div class="ptext"><span>Asking ${esc(ai.model||"the AI")} with your scan results… up to ${ai.timeout||45} s. The built-in rules are shown if it doesn't answer.</span></div>`;
+  if(refresh&&ai.provider!=="rules")$("#recCard").innerHTML=`<b style="font-size:15px">Recommendations</b><div class="bar indet" style="margin-top:12px"><i></i></div><div class="ptext"><span>Asking ${esc(["auto","ollama"].includes(ai.provider)?((ai.ollama&&ai.ollama.model)||ai.ollama_model||"local Ollama"):(ai.model||"the AI"))} with your scan results… up to ${ai.timeout||60} s. The built-in rules are shown if it doesn't answer.</span></div>`;
   try{D.recs=refresh?await post("/api/recs/refresh"):await api("/api/recs")}catch(e){return snack(e.message,1)}renderRecs()}
 function recRow(it,i){const a=it.action||{},rv=a.type==="review";
   const tags=`<span class="tag ${it.source==="AI"?"src-ai":"src-rules"}">${it.source==="AI"?"AI":"Rules"}</span>`+(it.size?`<span class="chipsz">≈ ${fmtB(it.size)}</span>`:"")+
@@ -4952,8 +5194,8 @@ function recRow(it,i){const a=it.action||{},rv=a.type==="review";
     <div class="ra">${rv?`<button class="ghost mini" data-rv="${i}">Review ›</button>`:`${it.tab&&it.tab!=="dashboard"?`<button class="ghost mini" data-rv="${i}">Open</button>`:""}<button class="btn mini ${it.risk==="high"?"danger":""}" data-ap="${i}">Apply…</button>`}</div></div>`}
 function renderRecs(){const r=D.recs;if(!r)return;const safe=r.items.filter(i=>i.action&&i.action.type!=="review"&&i.risk==="low");
   const nAI=r.ai_count||0,nR=r.items.length-nAI;
-  let h=`<div class="row" style="margin-bottom:4px"><b style="font-size:15px">Recommendations</b><span class="tag ${r.provider==="openai"?"src-ai":"src-rules"}">${r.provider==="openai"?"AI + rules":"rules"}</span>
-    <span style="color:var(--muted);font-size:12px;flex:1">${esc(r.time||"")}${r.provider==="openai"?` · ${nAI} from AI${r.model?` (${esc(r.model)}${r.seconds!=null?`, ${r.seconds} s`:""})`:""}, ${nR} from rules`:""} · every Apply asks you to confirm first</span>
+  let h=`<div class="row" style="margin-bottom:4px"><b style="font-size:15px">Recommendations</b><span class="tag ${nAI?"src-ai":"src-rules"}">${nAI?(r.backend==="ollama"?"local AI + rules":"AI + rules"):"rules"}</span>
+    <span style="color:var(--muted);font-size:12px;flex:1">${esc(r.time||"")}${r.provider!=="rules"?` · ${nAI} from AI${r.model?` (${esc(r.model)}${r.seconds!=null?`, ${r.seconds} s`:""})`:""}, ${nR} from rules`:""} · every Apply asks you to confirm first</span>
     <button class="ghost mini" id="recRefresh">Refresh</button><button class="btn mini" id="recSafe" ${safe.length?"":"disabled"}>Apply all safe (${safe.length})…</button></div>`;
   if(r.note)h+=`<div class="note" style="color:var(--warn)">${esc(r.note)}</div>`;
   if(r.hidden)h+=`<div class="note">${r.hidden} suggestion${r.hidden>1?"s":""} hidden: already applied (run a Smart Scan to re-check) or Windows wouldn't allow it.</div>`;
@@ -5173,18 +5415,25 @@ $$("#procSort button").forEach(b=>b.onclick=()=>{M.sort=b.dataset.s;renderProcs(
 async function loadSettings(){try{S.ai=await api("/api/ai")}catch(e){return snack(e.message,1)}renderAI()}
 function renderAI(){const a=S.ai;$("#aiToggle").classList.toggle("on",a.enabled);$("#aiState").textContent=a.enabled?"On":"Off";
   $$("#aiProv button").forEach(b=>b.classList.toggle("on",b.dataset.p===a.provider));
-  $("#aiUrl").value=a.base_url||"";$("#aiModel").value=a.model||"";$("#aiKey").value=a.key_env||"";$("#aiTimeout").value=a.timeout||45;
-  const ai=a.provider==="openai";["#aiUrl","#aiModel","#aiKey","#aiTimeout","#aiTest","#aiLoadModels"].forEach(s=>$(s).disabled=!ai);
-  $("#aiNote").innerHTML=(ai?`The API key itself is never stored or logged. Set it as a Windows environment variable named <b>${esc(a.key_env||"…")}</b> (${a.key_present?'<span class="tag ok">found</span>':'<span class="tag warn">not set</span>'}); the app reads it only when it asks the endpoint for suggestions. A local server (LM Studio or Ollama) needs no key. AI suggestions can only use the app's own allowlisted actions, and every one is checked by the app before it's shown.`
+  $("#aiUrl").value=a.base_url||"";$("#aiModel").value=a.model||"";$("#aiKey").value=a.key_env||"";$("#aiTimeout").value=a.timeout||60;
+  $("#aiOlModel").value=a.ollama_model||"";$("#aiOlAuto").checked=a.ollama_autostart!==false;
+  const ol=["auto","ollama"].includes(a.provider),orr=["auto","openrouter","openai"].includes(a.provider);
+  $$(".olOnly").forEach(e=>e.style.display=ol?"":"none");$$(".orOnly").forEach(e=>e.style.display=orr?"":"none");
+  const ai=a.provider!=="rules";["#aiTimeout","#aiTest"].forEach(s=>$(s).disabled=!ai);
+  const st=a.ollama||{};
+  $("#aiNote").innerHTML=(ol?`Local Ollama (${esc(a.ollama_url||"http://127.0.0.1:11434")}): ${st.running?`<span class="tag ok">running</span> ${(st.models||[]).length} model(s) installed${st.model?`, using <b>${esc(st.model)}</b>`:""}`:'<span class="tag warn">not running</span>'+(a.ollama_autostart!==false&&st.installed?" — the app will start it when recommendations refresh":"")}. `:"")+
+    (orr?`The API key itself is never stored or logged. Set it as a Windows environment variable named <b>${esc(a.key_env||"…")}</b> (${a.key_present?'<span class="tag ok">found</span>':'<span class="tag warn">not set</span>'}); the app reads it only when it asks the endpoint for suggestions. A local server (LM Studio or Ollama) needs no key. AI suggestions can only use the app's own allowlisted actions, and every one is checked by the app before it's shown.`
     :"Built-in rules run locally with no network: they look at your last Smart Scan and suggest cleanups, organizing, startup changes, scans and app updates.")+
     (a.enabled?"":` <b>Currently off:</b> nothing is computed and no network calls are made.`)}
 $("#aiToggle").onclick=()=>{S.ai.enabled=!S.ai.enabled;renderAI()};
-$$("#aiProv button").forEach(b=>b.onclick=()=>{S.ai.provider=b.dataset.p;renderAI()});
-const aiForm=()=>({base_url:$("#aiUrl").value,model:$("#aiModel").value,key_env:$("#aiKey").value,timeout:+$("#aiTimeout").value||45});
+$$("#aiProv button").forEach(b=>b.onclick=()=>{Object.assign(S.ai,aiForm());S.ai.provider=b.dataset.p;renderAI()});
+const aiForm=()=>({base_url:$("#aiUrl").value,model:$("#aiModel").value,key_env:$("#aiKey").value,timeout:+$("#aiTimeout").value||60,ollama_model:$("#aiOlModel").value,ollama_autostart:$("#aiOlAuto").checked,provider:S.ai.provider});
+$("#aiOlModels").onclick=async()=>{try{const r=await post("/api/ai/ollama",{});$("#aiOlList").innerHTML=(r.models||[]).map(m=>`<option value="${esc(m)}">installed</option>`).join("");
+  snack(r.running?`${(r.models||[]).length} Ollama model(s) installed. Click the Local Ollama model box to pick one.`:"Local Ollama isn't running.",!r.running)}catch(e){snack(e.message,1)}};
 $("#aiTest").onclick=async()=>{const o=$("#aiTestOut");o.innerHTML=`<span class="tag">testing…</span> one tiny request to ${esc($("#aiModel").value||"the model")}`;
   try{const t=await post("/api/ai/test",aiForm());
-    o.innerHTML=t.ok?`<span class="tag ok">connected</span> ${fmtN(t.ms)} ms · model <b>${esc(t.model)}</b>${t.provider?` via ${esc(t.provider)}`:""} · key ${t.key_present?"found":"not set"} · timeout ${t.timeout} s`
-      :`<span class="tag bad">failed</span> ${esc(t.error)} · after ${fmtN(t.ms)} ms · key ${t.key_present?"found":"not set"}`}
+    o.innerHTML=(t.note?`<div class="note">${esc(t.note)}</div>`:"")+(t.ok?`<span class="tag ok">connected</span> ${fmtN(t.ms)} ms · model <b>${esc(t.model)}</b>${t.provider?` via ${esc(t.provider)}`:""}${t.backend==="ollama"?"":` · key ${t.key_present?"found":"not set"}`} · timeout ${t.timeout} s`
+      :`<span class="tag bad">failed</span> ${esc(t.error)} · after ${fmtN(t.ms)} ms`)}
   catch(e){o.innerHTML=`<span class="tag bad">failed</span> ${esc(e.message)}`}};
 $("#aiLoadModels").onclick=async()=>{try{const r=await post("/api/ai/models",aiForm());$("#aiModelList").innerHTML=r.items.map(m=>`<option value="${esc(m.id)}">${m.free?"free":""}</option>`).join("");
   snack(`${r.items.length} models loaded${r.items.some(m=>m.free)?` (${r.items.filter(m=>m.free).length} free)`:""}. Click the Model box to pick one.`)}catch(e){snack(e.message,1)}};

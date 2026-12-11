@@ -24,7 +24,7 @@ Scans are read-only. Nothing is deleted or moved until you confirm the action in
 - **Startup** — Review and toggle startup items (and, where allowed, scheduled tasks). Items can be switched back on; nothing is deleted here.
 - **Monitor** — Live CPU, memory, disk, network and (when NVIDIA tools are available) GPU usage, plus a process list. Monitoring runs only while the Monitor view is being watched. Ending a process requires an explicit action and refuses protected Windows processes.
 - **Activity & safety** — A local log of actions taken in the app.
-- **Recommendations (optional, off by default)** — Built-in rules with no network, or an OpenAI-compatible provider such as OpenRouter, LM Studio or Ollama. Suggestions are allowlisted and re-validated on the server. The recommender never proposes emptying the Recycle Bin or sending raw file lists to recycle. Every apply step still requires confirmation.
+- **Recommendations (optional, off by default)** — Built-in rules with no network, or AI suggestions. Since v3.2.0 the default AI is **Auto**: local Ollama first (offline, no key; uses an installed model such as `qwen2.5:3b`, and can start `ollama serve` if it isn't running, without installing or downloading models), then OpenRouter only if its key works. Settings lets you pick Auto, Local Ollama, OpenRouter, another OpenAI-compatible endpoint (LM Studio), or rules only. Suggestions are allowlisted and re-validated on the server. The recommender never proposes emptying the Recycle Bin or sending raw file lists to recycle. Every apply step still requires confirmation.
 - **Admin relaunch** — Some Windows locations need elevation. The app can request a UAC prompt; it never elevates automatically.
 
 ## Screenshots
@@ -39,14 +39,14 @@ Scans are read-only. Nothing is deleted or moved until you confirm the action in
 
 The installer is the supported way to install PC Cleanup & Organizer:
 
-- [Latest GitHub release](https://github.com/asjames18/pc-cleanup-organizer/releases/latest) — `PCCleanup-Setup-3.1.2.zip`
+- [Latest GitHub release](https://github.com/asjames18/pc-cleanup-organizer/releases/latest) — `PCCleanup-Setup-3.2.0.zip`
 - [melanatedintech.com/apps](https://melanatedintech.com/apps)
 
-Current release: **3.1.2**. The zip is 176 KB. Tested on Windows 11.
+Current release: **3.2.0**. The zip is 181 KB. Tested on Windows 11.
 
 ## Install
 
-1. Download `PCCleanup-Setup-3.1.2.zip` and open it.
+1. Download `PCCleanup-Setup-3.2.0.zip` and open it.
 2. Double-click `Install-PCCleanup.cmd`. If you run it from inside the zip, it unpacks itself first. Extracting the zip first also works.
 3. If Windows SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. The installer is not code-signed.
 4. The app needs Python 3.10 or newer and no extra packages. If Python is missing, the installer can install Python 3.13.17 for your account from python.org (the download's SHA-256 and signature are checked; no administrator account is required). There is no Whisper model and no pip install step.
@@ -60,19 +60,19 @@ To uninstall, double-click `Uninstall-PCCleanup.cmd` or use **Start menu > Unins
 
 ## Verify the SHA-256
 
-The SHA-256 of `PCCleanup-Setup-3.1.2.zip` is:
+The SHA-256 of `PCCleanup-Setup-3.2.0.zip` is:
 
 ```
-6eff2f261db9b2c109e4722031052ded90240ce3739d3cbee44de4765172ca5d
+2212008b7c9dac155616dd048fcb3daad652d0dc51fc1069056e59d1ccc31a9b
 ```
 
 On Windows, open Command Prompt in the folder that contains the zip and run:
 
 ```bat
-certutil -hashfile PCCleanup-Setup-3.1.2.zip SHA256
+certutil -hashfile PCCleanup-Setup-3.2.0.zip SHA256
 ```
 
-The hash should match the value above and the `PCCleanup-Setup-3.1.2.zip.sha256` file attached to the [release](https://github.com/asjames18/pc-cleanup-organizer/releases/latest). If it does not match, do not run the installer.
+The hash should match the value above and the `PCCleanup-Setup-3.2.0.zip.sha256` file attached to the [release](https://github.com/asjames18/pc-cleanup-organizer/releases/latest). If it does not match, do not run the installer.
 
 ## System requirements
 
@@ -106,7 +106,7 @@ PC Cleanup & Organizer is local-first.
 - Several system locations (Windows Update download cache, Delivery Optimization cache, NVIDIA installer cache) can be measured but are review-only; this app will not clean them.
 - Temp and cache files that are cleaned are deleted (not recycled) and are skipped when in use. User files sent from Scan can go to the Recycle Bin, and the app refuses to recycle every copy in a duplicate group.
 - Organize can be undone from the last operation. An action log is written under `logs/`.
-- When recommendations use an OpenAI-compatible provider, the app sends a compact snapshot (sizes, names, ages and ids). File contents and secrets are not included. The API key is read from an environment variable (default name `OPENROUTER_API_KEY`) and is never stored in `ai-settings.json`, `settings.json` or logs. The model may only pick from a capability-filtered allowlist.
+- With the default local Ollama provider, nothing leaves this PC. When recommendations use an online provider such as OpenRouter, the app sends a compact snapshot (sizes, names, ages and ids). File contents and secrets are not included. The API key is read from an environment variable (default name `OPENROUTER_API_KEY`) and is never stored in `ai-settings.json`, `settings.json` or logs. The model may only pick from a capability-filtered allowlist.
 - Administrator rights are never taken automatically. Elevation uses a standard UAC prompt, and only when you ask.
 
 ## Build from source
@@ -123,7 +123,7 @@ To build the installer zip:
 python packaging\build_dist.py . dist
 ```
 
-This writes `dist\PCCleanup-Setup-3.1.2.zip` and `dist\PCCleanup-Setup-3.1.2.zip.sha256`. The packager refuses to build if packed files contain API keys or personal strings.
+This writes `dist\PCCleanup-Setup-3.2.0.zip` and `dist\PCCleanup-Setup-3.2.0.zip.sha256`. The packager refuses to build if packed files contain API keys or personal strings.
 
 On first run the app creates `settings.json` and `ai-settings.json`. You can copy the `*.example.json` files to those names and edit them; leave `last_scan` empty. Do not commit the live settings files. Defaults include `old_days` of 90, `dup_min_kb` of 100, and an organize rule of `type` (or `date` for `YYYY\MM` folders).
 
